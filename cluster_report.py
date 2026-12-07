@@ -299,13 +299,15 @@ def summarize_project_storage(projects, *, cluster):
     storage = []
 
     if cluster == "atlas":
-        unit = "GB"
+        unit = "TB"
         for project in projects:
+            usage = project["UsedGB"]
+            quota = project["QuotaGB"]
             storage.append(
                 {
                     "Project": project["Project"],
-                    "Used": project["UsedGB"],
-                    "Quota": project["QuotaGB"],
+                    "Used": 0 if usage == "<1" else usage / 1000,
+                    "Quota": 0 if quota == "<1" else quota / 1000,
                 }
             )
     elif cluster == "ceres":
@@ -329,11 +331,7 @@ def summarize_project_storage(projects, *, cluster):
     else:
         raise ValueError(f"Unsupported cluster: {cluster!r}")
 
-    def usage_sort_key(project):
-        used = project["Used"]
-        return 0.5 if used == "<1" else used
-
-    storage.sort(key=usage_sort_key, reverse=True)
+    storage.sort(key=lambda project: project["Used"], reverse=True)
 
     return {
         "Unit": unit,
@@ -385,9 +383,11 @@ def summarize_gpu_jobs(jobs):
     }
 
 
-def write_excel_report(summary, start_date, end_date, output_path):
+def write_excel_report(summary, start_date, end_date, output_path, *, cluster):
+    cluster_name = cluster.capitalize()
+
     with xlsxwriter.Workbook(output_path) as workbook:
-        sheet = workbook.add_worksheet("Cluster Report")
+        sheet = workbook.add_worksheet(f"{cluster_name} Cluster Report")
 
         project_storage = summary["project_storage"]
         storage_unit = project_storage["Unit"]
@@ -397,12 +397,17 @@ def write_excel_report(summary, start_date, end_date, output_path):
         heading = workbook.add_format({"bold": True})
         integer = workbook.add_format({"num_format": "#,##0"})
         decimal = workbook.add_format({"num_format": "#,##0.00"})
+        storage_format = (
+            workbook.add_format({"num_format": "#,##0.000;-#,##0.000;0"})
+            if storage_unit == "TB"
+            else decimal
+        )
         percent = workbook.add_format({"num_format": "0.00%"})
 
         sheet.set_column("A:A", 38)
         sheet.set_column("B:C", 22)
 
-        sheet.write("A1", "Cluster Usage Report", heading)
+        sheet.write("A1", f"{cluster_name} Cluster Usage Report", heading)
         sheet.write("A2", f"Period: {start_date} to {end_date} (end exclusive)")
 
         sheet.write_row("A4", ["CPU Utilization", "Period", "YTD"], heading)
@@ -499,12 +504,12 @@ def write_excel_report(summary, start_date, end_date, output_path):
 
         for project in project_storage["Top10Projects"]:
             sheet.write_string(row, 0, project["Project"])
-            sheet.write(row, 1, project["Used"], decimal)
+            sheet.write(row, 1, project["Used"], storage_format)
             quota = project["Quota"]
-            sheet.write(row, 2, quota if quota is not None else "N/A", decimal)
+            sheet.write(row, 2, quota if quota is not None else "N/A", storage_format)
             row += 1
 
-        compute_sheet = workbook.add_worksheet("Compute Usage")
+        compute_sheet = workbook.add_worksheet(f"{cluster_name} Compute Usage")
         compute_sheet.set_column("A:A", 50)
         compute_sheet.set_column("B:B", 24)
         compute_sheet.freeze_panes(1, 0)
@@ -524,7 +529,7 @@ def write_excel_report(summary, start_date, end_date, output_path):
         if accounts:
             compute_sheet.autofilter(0, 0, len(accounts), 1)
 
-        storage_sheet = workbook.add_worksheet("Project Storage")
+        storage_sheet = workbook.add_worksheet(f"{cluster_name} Project Storage")
         storage_sheet.set_column("A:A", 50)
         storage_sheet.set_column("B:C", 22)
         storage_sheet.freeze_panes(1, 0)
@@ -539,9 +544,11 @@ def write_excel_report(summary, start_date, end_date, output_path):
 
         for row, project in enumerate(projects, start=1):
             storage_sheet.write_string(row, 0, project["Project"])
-            storage_sheet.write(row, 1, project["Used"], decimal)
+            storage_sheet.write(row, 1, project["Used"], storage_format)
             quota = project["Quota"]
-            storage_sheet.write(row, 2, quota if quota is not None else "N/A", decimal)
+            storage_sheet.write(
+                row, 2, quota if quota is not None else "N/A", storage_format
+            )
 
         if projects:
             storage_sheet.autofilter(0, 0, len(projects), 2)
@@ -554,8 +561,8 @@ def write_excel_report(summary, start_date, end_date, output_path):
             chart.add_series(
                 {
                     "name": "Allocated CPU Hours",
-                    "categories": ["Compute Usage", 1, 0, compute_count, 0],
-                    "values": ["Compute Usage", 1, 1, compute_count, 1],
+                    "categories": [compute_sheet.name, 1, 0, compute_count, 0],
+                    "values": [compute_sheet.name, 1, 1, compute_count, 1],
                 }
             )
 
@@ -576,8 +583,14 @@ def write_excel_report(summary, start_date, end_date, output_path):
                 chart.add_series(
                     {
                         "name": name,
-                        "categories": ["Project Storage", 1, 0, storage_count, 0],
-                        "values": ["Project Storage", 1, column, storage_count, column],
+                        "categories": [storage_sheet.name, 1, 0, storage_count, 0],
+                        "values": [
+                            storage_sheet.name,
+                            1,
+                            column,
+                            storage_count,
+                            column,
+                        ],
                     }
                 )
 
@@ -605,11 +618,7 @@ def write_excel_report(summary, start_date, end_date, output_path):
                 "Project",
                 "Used",
                 used_header,
-                (
-                    "Project Storage Share (excludes usage <1 GB)"
-                    if storage_unit == "GB"
-                    else "Project Storage Usage Share"
-                ),
+                "Project Storage Usage Share",
                 "T31",
             ),
         ]
@@ -623,12 +632,6 @@ def write_excel_report(summary, start_date, end_date, output_path):
             title,
             position,
         ) in pie_configs:
-            records = [
-                record
-                for record in records
-                if isinstance(record[value_key], (int, float))
-            ]
-
             slices = [(record[name_key], record[value_key]) for record in records[:10]]
 
             other = sum(record[value_key] for record in records[10:])
@@ -642,12 +645,12 @@ def write_excel_report(summary, start_date, end_date, output_path):
             source_sheet.set_column("F:F", 24)
             source_sheet.write_row("E1", ["Usage Share", unit], heading)
 
+            value_format = storage_format if source_sheet is storage_sheet else decimal
             for row, (name, value) in enumerate(slices, start=1):
                 source_sheet.write_string(row, 4, name)
-                source_sheet.write(row, 5, value, decimal)
+                source_sheet.write(row, 5, value, value_format)
 
             chart = workbook.add_chart({"type": "pie"})
-
             chart.add_series(
                 {
                     "name": title,
@@ -663,7 +666,6 @@ def write_excel_report(summary, start_date, end_date, output_path):
             chart.set_title({"name": title})
             chart.set_legend({"position": "right"})
             chart.set_size({"width": 800, "height": 500})
-
             sheet.insert_chart(position, chart)
 
 
@@ -751,7 +753,7 @@ def main():
 
     output_path = args.output or f"{cluster}-report-{args.start}-to-{args.end}.xlsx"
 
-    write_excel_report(summary, args.start, args.end, output_path)
+    write_excel_report(summary, args.start, args.end, output_path, cluster=cluster)
     print(f"Report saved to {output_path}")
 
 
